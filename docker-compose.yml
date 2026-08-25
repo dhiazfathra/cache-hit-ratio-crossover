@@ -1,0 +1,70 @@
+name: cache-hit-ratio-crossover
+
+# Images are pinned by content digest so the harness is reproducible:
+#   postgres:18-alpine  sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2
+#   redis:7.2-alpine    sha256:ccd6aa8d45ff3f033d6fa15b8cc1a50579f65c89f38cf9bb607a954c4f2128ed
+#   grafana/k6:latest   sha256:5221b620a4f874faff6e32ba597aa667c058391fe4898b1c6f6377f062c6cdec
+#   golang:1.27-alpine  sha256:4c9fe60190a2a3350ddc51de80d0224b8a6698d12bdfc999fee45ea9d6c46dbc
+#   alpine:3.21         sha256:48b0309ca019d89d40f670aa1bc06e426dc0931948452e8491e3d65087abc07d
+
+x-app: &app
+  build: .
+  environment: &env
+    DATABASE_URL: postgres://bench:bench@postgres:5432/bench?sslmode=disable
+    REDIS_ADDR: redis:6379
+    POOL_MAX_CONNS: "32"
+    CACHE_TTL: "5s"
+    LISTEN: ":8080"
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2
+    environment:
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench
+      POSTGRES_DB: bench
+    command:
+      ["postgres", "-c", "shared_buffers=1GB", "-c", "max_connections=200",
+       "-c", "effective_cache_size=3GB", "-c", "work_mem=16MB"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bench"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # maxmemory is set well above the working set on purpose: eviction is NOT the
+  # knob in this experiment. The cache is bounded by its TTL, and the skew is
+  # the only independent variable. `noeviction` makes an accidental overflow a
+  # loud error instead of a quiet change to the hit ratio.
+  redis:
+    image: redis@sha256:ccd6aa8d45ff3f033d6fa15b8cc1a50579f65c89f38cf9bb607a954c4f2128ed
+    command:
+      ["redis-server", "--save", "", "--appendonly", "no",
+       "--maxmemory", "512mb", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  seed:
+    <<: *app
+    entrypoint: ["seed"]
+    restart: "no"
+    profiles: ["tools"]
+
+  k6:
+    image: grafana/k6@sha256:5221b620a4f874faff6e32ba597aa667c058391fe4898b1c6f6377f062c6cdec
+    entrypoint: ["k6"]
+    working_dir: /work
+    volumes: [".:/work"]
+    profiles: ["tools"]
+
+  app:
+    <<: *app
+    ports: ["18091:8080"]

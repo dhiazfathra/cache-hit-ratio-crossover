@@ -1,0 +1,8 @@
+.DS_Store
+.serena/
+.procoder/state/
+.claude/settings.local.json
+.tokensave
+.ruff_cache/
+load/keys/
+results/.progress
