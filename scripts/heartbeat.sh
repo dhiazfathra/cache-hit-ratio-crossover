@@ -20,7 +20,8 @@
 #     hb_finish                    after the last cell
 #
 #   CLI (from a supervising agent, or a human):
-#     heartbeat.sh status [dir]    one-line state; exit 0 live, 2 stalled, 3 no run
+#     heartbeat.sh status [dir]    one-line state; exit 0 ok, 2 stalled, 3 no run,
+#                                  4 finished but incomplete (failures, or nothing measured)
 #     heartbeat.sh watch  [dir]    block until the run finishes or stalls
 #
 # The stall threshold is DERIVED, not guessed: three times the longest cell
@@ -122,6 +123,15 @@ hb_finish() {
 _hb_threshold() { # 3x the longest completed cell, floor 300s
 	local m t
 	m=$(_hb_get max_cell_secs 0)
+	# Before any cell has completed there is no observed duration to scale from,
+	# and the pre-sweep work (calibration probes, seeding a corpus, warming a
+	# cache) is routinely the longest single step in the whole run. A 300s floor
+	# would report a healthy calibration as a stall. Grant a wider warm-up grace
+	# until the first cell lands and the threshold can be derived from evidence.
+	if [ "$m" -eq 0 ]; then
+		echo 1800
+		return
+	fi
 	t=$((m * 3))
 	[ "$t" -lt 300 ] && t=300
 	echo "$t"
@@ -144,6 +154,14 @@ _hb_status() {
 	thr=$(_hb_threshold)
 
 	if [ "$state" = finished ]; then
+		# "Finished" is not "succeeded". A run that aborted on a refusal gate, or
+		# ran to the end measuring nothing, reaches this branch — and reporting
+		# exit 0 for it is how a failed run gets mistaken for a clean one. Only a
+		# run with cells measured and none failed is a pass.
+		if [ "$f" -gt 0 ] || [ "$m" -eq 0 ]; then
+			echo "FINISHED INCOMPLETE: $m measured, $s skipped, $f failed of $t — no valid result set"
+			return 4
+		fi
 		echo "finished: $m measured, $s skipped, $f failed"
 		return 0
 	fi

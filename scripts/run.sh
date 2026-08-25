@@ -25,8 +25,14 @@ RATE=${RATE:-1200}
 DUR=${DUR:-20s}
 WARM=${WARM:-8s} # discarded: the TTL cache needs a few periods to reach steady state
 MIN_SAMPLES=${MIN_SAMPLES:-200}
-VUS=${VUS:-256}
-MAXVUS=${MAXVUS:-2048}
+# preAllocatedVUs:maxVUs. Sized to what is actually in flight, NOT padded "to be
+# safe": each k6 VU gets its own copy of the replayed key stream, so a 400 000
+# key file at 256 preallocated VUs put the k6 container well over a gigabyte and
+# it was killed mid-cell. At 1 200/s against a ~1 ms response only a handful of
+# requests are ever in flight; the ceiling is what stops a transient stall from
+# cascading.
+VUS=${VUS:-64}
+MAXVUS=${MAXVUS:-512}
 
 # The stampede arms: every request on ONE key, driven hard enough that the
 # window after each TTL expiry contains many concurrent misses.
@@ -72,8 +78,15 @@ require_healthy() {
 }
 
 # ---- lock-free preparation -------------------------------------------------
+# One calibration cell, plus the sweep, plus the stampede -- and 3 pre-sweep
+# steps, which are counted so seeding and the parity walk tick like any other
+# long step rather than looking like a hang.
+hb_init "$((3 + 1 + REPS * $(echo "$SKEWS" | wc -w) * $(echo "$ARMS" | wc -w) + REPS * $(echo "$STAMPEDE_FILLS" | wc -w) * $(echo "$STAMPEDE_ARMS" | wc -w)))"
+
+hb_cell "prepare:seed"
 docker compose up -d --build postgres redis
 docker compose run --rm seed
+hb_tick
 docker compose up -d --build app
 for _ in $(seq 90); do
 	healthy && break
@@ -81,21 +94,42 @@ for _ in $(seq 90); do
 done
 healthy || {
 	echo "app never became healthy" >&2
+	hb_done "prepare:seed" fail
 	exit 1
 }
+hb_done "prepare:seed" ok
 
 # The key streams, generated in Go with the recorded seed so both arms of every
 # comparison replay the byte-identical sequence of keys.
-KEYCOUNT=${KEYCOUNT:-400000}
+# The key stream only has to cover one cell: the warm-up's draws plus the
+# measured window's. Every VU holds its own copy of it, so generating ten times
+# what a cell consumes costs memory in the load generator and buys nothing.
+KEYCOUNT=${KEYCOUNT:-40000}
+hb_cell "prepare:keystreams"
 # shellcheck disable=SC2086 # SKEWS is a deliberate word-split list
 go run ./cmd/keys load/keys "$KEYCOUNT" $SKEWS
+hb_done "prepare:keystreams" ok
 
 # Correctness gates the measurement window: the whole keyspace, every path,
 # byte-identical to planted truth. No latency number is recorded before this
 # passes.
+hb_cell "prepare:parity-gate"
 appcurl -X POST "$APP/reset" >/dev/null
-go test ./bench -run TestEveryKeyMatchesPlantedTruthOnEveryPath -count=1 -timeout 30m -v 2>&1 | tail -5
-go test ./bench -run TestOutOfRangeKeysRejected -count=1
+# The parity walk is a multi-minute step, so it ticks while it works.
+(
+	while sleep 20; do hb_tick; done
+) &
+ticker=$!
+if go test ./bench -run TestEveryKeyMatchesPlantedTruthOnEveryPath -count=1 -timeout 30m -v 2>&1 | tail -5 &&
+	go test ./bench -run TestOutOfRangeKeysRejected -count=1; then
+	kill "$ticker" 2>/dev/null
+	hb_done "prepare:parity-gate" ok
+else
+	kill "$ticker" 2>/dev/null
+	hb_done "prepare:parity-gate" fail
+	echo "parity gate failed; refusing to measure" >&2
+	exit 1
+fi
 
 # ---- exclusive measurement window -----------------------------------------
 if [ -x "$LOCK" ]; then
@@ -217,9 +251,6 @@ cell() { # out mode arm skew rate dur rep [fill_ms] [maxvus]
 		return 1
 	fi
 }
-
-# One calibration cell, plus the sweep, plus the stampede.
-hb_init "$((1 + REPS * $(echo "$SKEWS" | wc -w) * $(echo "$ARMS" | wc -w) + REPS * $(echo "$STAMPEDE_FILLS" | wc -w) * $(echo "$STAMPEDE_ARMS" | wc -w)))"
 
 # Calibration gate, run first and on the baseline: if the uncached arm cannot
 # hold the offered rate then every delta in the matrix is measured against a
