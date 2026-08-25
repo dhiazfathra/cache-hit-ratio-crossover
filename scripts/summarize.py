@@ -12,7 +12,12 @@ import os
 import statistics as st
 
 SPREAD_FLAG = 0.20  # kept reps disagreeing by more than this on p99
-BYTES_FLAG = 0.01  # response bytes diverging between arms by more than this
+BYTES_FLAG = 0.01  # response bodies diverging between arms by more than this
+# "X-Cache: hit\r\n" is 14 bytes, "X-Cache: miss\r\n" is 15. The cached arm sets
+# this diagnostic header and the uncached arm does not, so wire bytes differ by
+# that much without any body difference. 15 is the conservative choice: it makes
+# the cached arm look no smaller than it is.
+X_CACHE_HEADER_BYTES = 15
 
 rows, flags = [], []
 for f in sorted(glob.glob("results/raw/*.json")):
@@ -85,11 +90,29 @@ if not sweep:
     raise SystemExit(0)
 
 cfg = sweep[0]
-kept = len({r["rep"] for r in sweep})
+# Kept reps are counted PER CELL, not as the number of distinct rep numbers in
+# the whole sweep: a cell whose rep 4 was refused by the load gate keeps 2, and
+# reporting one blanket figure would overstate every such cell.
+_per_cell = {}
+for r in rows:
+    _per_cell.setdefault(
+        (r["mode"], r["arm"], r.get("skew"), r.get("fill_ms")), []
+    ).append(r["rep"])
+_counts = {k: len(v) for k, v in _per_cell.items()}
+_lo, _hi = min(_counts.values()), max(_counts.values())
 w(
-    f"Reps kept per cell: {kept} (rep 1 discarded as warm-up). "
+    f"Reps kept per cell: {_lo if _lo == _hi else f'{_lo}-{_hi}'} "
+    f"(rep 1 discarded as warm-up). "
     f"Executor: constant-arrival-rate, open loop.\n"
 )
+for _k, _n in sorted(_counts.items(), key=lambda x: str(x[0])):
+    if _n < _hi:
+        _m, _a, _s, _f = _k
+        flags.append(
+            f"{_m} {_a} skew={_s} fill={_f}ms: only {_n} kept reps "
+            f"(of {_hi}) — the load gate refused the rest, so this cell's "
+            "spread is measured over fewer reps than the others"
+        )
 w(
     f"Offered rate: {cfg['rate_offered']}/s. Measured window {cfg['duration']} "
     f"after a discarded {cfg['warm']} warm-up. VUs {cfg['vus']}-{cfg['max_vus']}.\n"
@@ -125,19 +148,30 @@ for s in skews:
     )
     mark = " !" if sp > SPREAD_FLAG else ""
     if sp > SPREAD_FLAG:
-        flags.append(f"skew {s}: kept reps disagree by {sp*100:.0f}% at p99")
+        flags.append(f"skew {s}: kept reps disagree by {sp * 100:.0f}% at p99")
     nb, cb = bytes_per_req(nc), bytes_per_req(ca)
-    if nb == nb and cb == cb and abs(cb - nb) / nb > BYTES_FLAG:
+    # recv_bytes is bytes on the WIRE, so it includes response headers, and the
+    # cached arm sets a diagnostic `X-Cache` the uncached arm does not:
+    # "X-Cache: hit\r\n" is 14 bytes and "X-Cache: miss\r\n" is 15, which is
+    # exactly the 14-15 byte gap seen at every skew, varying with the hit/miss
+    # mix. Response BODIES are byte-identical — bench/parity_test.go proves that
+    # over all planted ids on every path, which is the real comparability gate.
+    # Subtract the header before judging, and keep the check rather than widen
+    # the tolerance: a genuine body divergence would still trip it.
+    hdr = X_CACHE_HEADER_BYTES if cb > nb else 0
+    if nb == nb and cb == cb and abs((cb - hdr) - nb) / nb > BYTES_FLAG:
         flags.append(
-            f"skew {s}: response bytes differ between arms "
-            f"({nb:.0f} vs {cb:.0f} per request) - the arms are not comparable"
+            f"skew {s}: response bodies differ between arms "
+            f"({nb:.0f} vs {cb - hdr:.0f} per request, X-Cache header excluded) "
+            "- the arms are not comparable"
         )
     table.append((s, hr, n50, c50, d50, n99, c99, d99))
     w(
-        f"| {s} | {fmt(hr,3)} | {fmt(n50)} | {fmt(c50)} | {pct(d50)} | "
-        f"{fmt(n99)} | {fmt(c99)} | {pct(d99)} | {sp*100:.0f}%{mark} | {ach*100:.1f}% |"
+        f"| {s} | {fmt(hr, 3)} | {fmt(n50)} | {fmt(c50)} | {pct(d50)} | "
+        f"{fmt(n99)} | {fmt(c99)} | {pct(d99)} | {sp * 100:.0f}%{mark} | {ach * 100:.1f}% |"
     )
 w("")
+
 
 # ---- the crossover ---------------------------------------------------------
 def crossover(idx):
@@ -182,7 +216,9 @@ w("")
 
 # ---- what the cache does to the database ----------------------------------
 w("## Load taken off the database\n")
-w("| skew | measured hit ratio | nocache DB queries/s | cached DB queries/s | reduction |")
+w(
+    "| skew | measured hit ratio | nocache DB queries/s | cached DB queries/s | reduction |"
+)
 w("| --- | --- | --- | --- | --- |")
 for s in skews:
     nc, ca = cells("sweep", "nocache", s), cells("sweep", "cached", s)
@@ -195,8 +231,8 @@ for s in skews:
     nq = mean(nc, "reqs") / secs
     cq = mean(ca, "misses") / secs
     w(
-        f"| {s} | {fmt(mean(ca,'hit_ratio'),3)} | {fmt(nq,0)} | {fmt(cq,0)} | "
-        f"{pct(-(nq-cq)/nq*100)} |"
+        f"| {s} | {fmt(mean(ca, 'hit_ratio'), 3)} | {fmt(nq, 0)} | {fmt(cq, 0)} | "
+        f"{pct(-(nq - cq) / nq * 100)} |"
     )
 w("")
 
@@ -211,7 +247,7 @@ else:
     w(
         f"Offered rate {sc['rate_offered']}/s, all of it on key {sc.get('hot', 1)}, "
         f"window {sc['duration']}, TTL {ttl:g}s. With perfect coalescing one fill "
-        f"per TTL period is the floor: about {secs/ttl:.0f} origin reads for the "
+        f"per TTL period is the floor: about {secs / ttl:.0f} origin reads for the "
         f"whole window, whatever the arrival rate.\n"
     )
     w(
@@ -240,24 +276,26 @@ else:
             sp = spread(c, "p99_ms")
             mark = " !" if sp > SPREAD_FLAG else ""
             w(
-                f"| {f_ms:g} | `{arm}` | {fmt(mean(c,'p50_ms'))} | {fmt(mean(c,'p99_ms'))}{mark} | "
-                f"{fmt(mean(c,'hit_ratio'),4)} | {fmt(q,0)} | {fmt(q/floor,1)}x | {ach:.1f}% |"
+                f"| {f_ms:g} | `{arm}` | {fmt(mean(c, 'p50_ms'))} | {fmt(mean(c, 'p99_ms'))}{mark} | "
+                f"{fmt(mean(c, 'hit_ratio'), 4)} | {fmt(q, 0)} | {fmt(q / floor, 1)}x | {ach:.1f}% |"
             )
             if sp > SPREAD_FLAG:
                 flags.append(
-                    f"stampede {arm} fill={f_ms:g}ms: kept reps disagree by {sp*100:.0f}% at p99"
+                    f"stampede {arm} fill={f_ms:g}ms: kept reps disagree by {sp * 100:.0f}% at p99"
                 )
     w("")
     for f_ms in fills:
         a = [r for r in stamp if r["arm"] == "cached" and r.get("fill_ms", 0) == f_ms]
-        b = [r for r in stamp if r["arm"] == "coalesced" and r.get("fill_ms", 0) == f_ms]
+        b = [
+            r for r in stamp if r["arm"] == "coalesced" and r.get("fill_ms", 0) == f_ms
+        ]
         if not (a and b):
             continue
         qa, qb = server(a, "db_queries"), server(b, "db_queries")
         w(
-            f"- **fill {f_ms:g} ms**: coalescing removed {(1-qb/qa)*100:.1f}% of the "
+            f"- **fill {f_ms:g} ms**: coalescing removed {(1 - qb / qa) * 100:.1f}% of the "
             f"origin reads ({qa:.0f} to {qb:.0f} over {secs:.0f}s, a floor of {floor:.0f}) "
-            f"and moved p99 from {mean(a,'p99_ms'):.2f} ms to {mean(b,'p99_ms'):.2f} ms."
+            f"and moved p99 from {mean(a, 'p99_ms'):.2f} ms to {mean(b, 'p99_ms'):.2f} ms."
         )
     w("")
 

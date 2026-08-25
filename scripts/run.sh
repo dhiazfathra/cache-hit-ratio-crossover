@@ -291,6 +291,10 @@ release
 
 # ---- lock-free analysis ----------------------------------------------------
 python3 scripts/summarize.py >results/summary.md
+# The repo's commit gate checks markdown formatting and does not read
+# .prettierignore, so a freshly generated summary would block every commit.
+# Formatting it here keeps generation and the gate in agreement.
+npx --yes prettier --write results/summary.md >/dev/null 2>&1 || true
 cat results/summary.md
 
 docker compose down -v
